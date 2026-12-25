@@ -23,7 +23,6 @@ import (
 	ovpntransport "github.com/sagernet/sing-box/transport/openvpn"
 	ovpn "github.com/sagernet/sing-openvpn"
 	"github.com/sagernet/sing-tun"
-	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -49,26 +48,6 @@ type ServerEndpoint struct {
 	device         device.Device
 	localAddresses []netip.Prefix
 	started        atomic.Bool
-}
-
-type udpEgressPacketConn struct {
-	*tun.UDPEgressConn
-}
-
-func (c *udpEgressPacketConn) ReadFrom(buffer []byte) (int, net.Addr, error) {
-	dataLength, source, err := c.ReadFromUDPAddrPort(buffer)
-	if err != nil {
-		return 0, nil, err
-	}
-	return dataLength, net.UDPAddrFromAddrPort(source), nil
-}
-
-func (c *udpEgressPacketConn) WriteTo(buffer []byte, destination net.Addr) (int, error) {
-	destinationAddress := M.SocksaddrFromNet(destination)
-	if !destinationAddress.IsIP() {
-		return 0, E.New("invalid UDP destination: ", destination)
-	}
-	return c.WriteToUDPAddrPort(buffer, destinationAddress.AddrPort())
 }
 
 func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.OpenVPNServerEndpointOptions) (adapter.Endpoint, error) {
@@ -198,11 +177,14 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 	if protocol == N.NetworkTCP {
 		streamListener, err = s.listener.ListenTCP()
 	} else {
-		var listenConfig net.ListenConfig
-		var egressEnabled bool
+		var (
+			listenConfig net.ListenConfig
+			udpDialer    *dialer.DefaultDialer
+		)
 		listenAddress := s.options.Listen.Build(netip.AddrFrom4([4]byte{127, 0, 0, 1}))
 		if listenAddress.IsUnspecified() && s.options.BindInterface == "" && s.options.RoutingMark == 0 && s.options.NetNs == "" {
-			udpDialer, dialerErr := dialer.NewDefault(s.ctx, option.DialerOptions{
+			var dialerErr error
+			udpDialer, dialerErr = dialer.NewDefault(s.ctx, option.DialerOptions{
 				AbstractDialerOptions: option.AbstractDialerOptions{
 					ReuseAddr:          s.options.ReuseAddr,
 					UDPFragment:        s.options.UDPFragment,
@@ -212,30 +194,13 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 			if dialerErr != nil {
 				return dialerErr
 			}
-			listenConfig.Control, egressEnabled = udpDialer.UDPListenerControl()
+			listenConfig.Control = udpDialer.UDPListenerControl()
 		}
 		packetConn, err = s.listener.ListenUDPWithConfig(listenConfig)
 		if err == nil {
 			tuneOpenVPNUDPSocket(packetConn)
-			if egressEnabled {
-				udpConn := packetConn.(*net.UDPConn)
-				networkManager := service.FromContext[adapter.NetworkManager](s.ctx)
-				egressPool := tun.NewUDPEgressPool(tun.UDPEgressPoolOptions{
-					Logger:           s.logger,
-					Network:          M.NetworkFromNetAddr(N.NetworkUDP, listenAddress),
-					Control:          listenConfig.Control,
-					InterfaceFinder:  networkManager.InterfaceFinder(),
-					InterfaceMonitor: networkManager.InterfaceMonitor(),
-					IsExempt: func() bool {
-						return networkManager.AutoRedirectOutputMark() != 0
-					},
-				})
-				listenPort := udpConn.LocalAddr().(*net.UDPAddr).AddrPort().Port()
-				if egressPool.SetEgressPort(listenPort) {
-					packetConn = &udpEgressPacketConn{tun.NewUDPEgressConn(udpConn, egressPool)}
-				} else {
-					egressPool.Close()
-				}
+			if udpDialer != nil {
+				packetConn = udpDialer.NewUDPListenerConn(s.logger, M.NetworkFromNetAddr(N.NetworkUDP, listenAddress), packetConn.(*net.UDPConn))
 			}
 		}
 	}
@@ -642,23 +607,13 @@ func (s *ServerEndpoint) readLoop(ctx context.Context) {
 		for i, packetBuffer := range serverPacketBuffers {
 			packetBuffers[i] = packetBuffer.Buffer
 		}
-		for start := 0; start < len(serverPacketBuffers); {
-			user := serverPacketBuffers[start].Username
-			end := start + 1
-			for end < len(serverPacketBuffers) && serverPacketBuffers[end].Username == user {
-				end++
+		err = s.device.WriteInboundBuffers(packetBuffers)
+		if err != nil {
+			if E.IsCanceled(err) || ctx.Err() != nil {
+				return
 			}
-			err = s.device.WriteInboundBuffersWithUser(packetBuffers[start:end], user)
-			if err != nil {
-				if E.IsCanceled(err) || ctx.Err() != nil {
-					buf.ReleaseMulti(packetBuffers)
-					return
-				}
-				s.logger.Debug(E.Cause(err, "write packet to device"))
-			}
-			start = end
+			s.logger.Debug(E.Cause(err, "write packet to device"))
 		}
-		buf.ReleaseMulti(packetBuffers)
 	}
 }
 
@@ -687,19 +642,11 @@ func (s *ServerEndpoint) DetachReturn(returnPath tun.Return) error {
 }
 
 func (s *ServerEndpoint) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
-	return s.JudgeFlowWithUser("", network, source, destination, firstPacket)
-}
-
-func (s *ServerEndpoint) JudgeFlowWithUser(user string, network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
-	return s.judgeFlow(s.ctx, user, s.localAddresses, network, source, destination, firstPacket)
+	return s.judgeFlow(s.ctx, s.server.AuthenticatedUsername(source.Addr()), s.localAddresses, network, source, destination, firstPacket)
 }
 
 func (s *ServerEndpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
-	s.NewDNSPacketWithUser("", payload, source, destination, writer)
-}
-
-func (s *ServerEndpoint) NewDNSPacketWithUser(user string, payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
-	s.newDNSPacket(log.ContextWithNewID(s.ctx), user, payload, source, destination, writer)
+	s.newDNSPacket(log.ContextWithNewID(s.ctx), s.server.AuthenticatedUsername(source.Addr), payload, source, destination, writer)
 }
 
 func (s *ServerEndpoint) WritePackets(packets [][]byte) error {
@@ -749,20 +696,12 @@ func (s *ServerEndpoint) writeRouteMisses(routeMisses []*ovpn.RouteMissError) {
 	}
 }
 
-func (s *ServerEndpoint) userFromContext(ctx context.Context) string {
-	if s.serverOptions.Authentication.Authenticator == nil {
-		return ""
-	}
-	user, _ := auth.UserFromContext[string](ctx)
-	return user
-}
-
 func (s *ServerEndpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	s.newConnection(ctx, s.userFromContext(ctx), s.localAddresses, conn, source, destination, onClose)
+	s.newConnection(ctx, s.server.AuthenticatedUsername(source.Addr), s.localAddresses, conn, source, destination, onClose)
 }
 
 func (s *ServerEndpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	s.newPacketConnection(ctx, s.userFromContext(ctx), s.localAddresses, conn, source, destination, onClose)
+	s.newPacketConnection(ctx, s.server.AuthenticatedUsername(source.Addr), s.localAddresses, conn, source, destination, onClose)
 }
 
 func (s *ServerEndpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {

@@ -12,7 +12,7 @@ MAIN_PARAMS = $(PARAMS) -tags "$(TAGS)"
 MAIN = ./cmd/sing-box
 PREFIX ?= $(shell go env GOPATH)
 
-.PHONY: test release docs docs_install publish_docs fmt_docs build schema lib_android lib_apple lib_windows
+.PHONY: test release build schema lib_android lib_apple lib_windows
 
 build:
 	export GOTOOLCHAIN=local && \
@@ -38,9 +38,6 @@ install:
 
 fmt:
 	@golangci-lint fmt
-
-fmt_docs:
-	cd docs && bun run format
 
 lint:
 	GOOS=linux golangci-lint run ./...
@@ -75,9 +72,6 @@ release:
 		dist/release
 	ghr --replace --draft --prerelease -p 5 "v${VERSION}" dist/release
 	rm -r dist/release
-
-release_repo:
-	go run ./cmd/internal/build goreleaser release -f .goreleaser.fury.yaml --clean
 
 release_install:
 	go install -v github.com/tcnksm/ghr@latest
@@ -240,9 +234,6 @@ submit_app_store:
 
 release_app_store: release_ios release_tvos submit_app_store
 
-publish_app_store:
-	go run -v ./cmd/internal/app_store_connect publish_app_store $(filter-out $@,$(MAKECMDGOALS))
-
 test:
 	@go test -v ./... && \
 	cd test && \
@@ -270,15 +261,6 @@ lib_apple:
 lib_windows: OUT ?= build/ffi
 lib_windows:
 	$(BUILD_LIBBOX) --platform windows
-
-docs:
-	cd docs && bun run dev
-
-publish_docs:
-	cd docs && bun run build && bun run deploy
-
-docs_install:
-	cd docs && bun install --frozen-lockfile
 
 clean:
 	rm -rf bin dist sing-box

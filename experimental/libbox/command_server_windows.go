@@ -21,7 +21,7 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/rw"
 	"github.com/sagernet/sing/service"
-	"github.com/sagernet/tailscale/atomicfile"
+	"github.com/sagernet/sing/service/filemanager"
 
 	"github.com/tailscale/go-winio"
 	"golang.org/x/sys/windows"
@@ -35,12 +35,17 @@ import (
 const (
 	windowsOwnerFileName       = "owner.json"
 	windowsLegacyUsersDirName  = "users"
+	windowsLegacyConfigName    = "config.json"
 	windowsStartOptionsName    = "start_options.json"
 	windowsServiceStateName    = "service.json"
 	windowsWorkingDirectory    = "working"
 	windowsTemporaryDirectory  = "temp"
 	windowsCommandPipeSDDLBase = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x%x;;;AU)"
 )
+
+type WindowsPlatformInterface interface {
+	UpdateCrashDumpDirectory(basePath string, workingPath string)
+}
 
 type WindowsCommandServer struct {
 	handler *windowsCommandHandler
@@ -49,8 +54,10 @@ type WindowsCommandServer struct {
 type windowsCommandHandler struct {
 	*desktop.WindowsPlatform
 	rpc.UnimplementedDesktopServer
-	server *CommandServer
-	root   string
+	server            *CommandServer
+	root              string
+	platformInterface WindowsPlatformInterface
+	fileManager       *desktop.RestrictedFileManager
 
 	access  sync.Mutex
 	closed  bool
@@ -74,11 +81,12 @@ type windowsOwnerState struct {
 	UserID string `json:"user_id"`
 }
 
-func NewWindowsCommandServer(root string) (*WindowsCommandServer, error) {
+func NewWindowsCommandServer(root string, platformInterface WindowsPlatformInterface) (*WindowsCommandServer, error) {
 	handler := &windowsCommandHandler{
-		root:  root,
-		state: windowsServiceState{SystemProxyEnabled: true},
-		peers: make(map[*windowsPeerConnection]struct{}),
+		root:              root,
+		platformInterface: platformInterface,
+		state:             windowsServiceState{SystemProxyEnabled: true},
+		peers:             make(map[*windowsPeerConnection]struct{}),
 	}
 	handler.reports = defaultWindowsReportSettings()
 	applyOOMOptions(handler.reports.OomKillerEnabled, handler.reports.OomKillerDisabled, handler.reports.OomMemoryLimit)
@@ -91,8 +99,8 @@ func NewWindowsCommandServer(root string) (*WindowsCommandServer, error) {
 	handler.WindowsPlatform = platform
 	ctx := baseContext(nil)
 	service.MustRegister[adapter.PlatformInterface](ctx, platform)
-	desktop.RegisterSecurityPolicy(ctx, handler.insecureModeEnabled)
-	handler.server = newCommandServer(ctx, handler,
+	handler.fileManager = desktop.RegisterSecurityPolicy(ctx, root, root, handler.insecureModeEnabled)
+	handler.server = newCommandServer(ctx, handler, nil,
 		grpc.WaitForHandlers(true),
 		grpc.Creds(&windowsPeerCredentials{handler: handler}),
 		grpc.ChainUnaryInterceptor(handler.authorizeUnary),
@@ -130,8 +138,12 @@ func (s *WindowsCommandServer) Start() error {
 	if err != nil {
 		return E.Cause(err, "listen command pipe")
 	}
-	if ownerID != "" && h.state.WasRunning {
+	restore := ownerID != "" && h.state.WasRunning
+	if restore {
 		h.access.Lock()
+	}
+	h.server.serve(listener)
+	if restore {
 		go func() {
 			defer h.access.Unlock()
 			if err := h.reload(h.server.ctx); err != nil {
@@ -143,7 +155,6 @@ func (s *WindowsCommandServer) Start() error {
 			}
 		}()
 	}
-	h.server.serve(listener)
 	return nil
 }
 
@@ -248,7 +259,7 @@ func (h *windowsCommandHandler) saveOwner() error {
 	if err != nil {
 		return err
 	}
-	return atomicfile.WriteFile(filepath.Join(h.root, windowsOwnerFileName), content, 0o600)
+	return filemanager.WriteFileAtomic(context.Background(), filepath.Join(h.root, windowsOwnerFileName), content, 0o600)
 }
 
 func (h *windowsCommandHandler) prepareOwnerLocked(connection *windowsPeerConnection) error {
@@ -275,6 +286,7 @@ func (h *windowsCommandHandler) claimLocked(connection *windowsPeerConnection) e
 }
 
 func (h *windowsCommandHandler) configureOwnerLocked(userID string) error {
+	invalidateLeakReports()
 	directory, working, err := prepareWindowsUserDirectory(h.root, userID)
 	if err != nil {
 		return E.Cause(err, "prepare user data directory")
@@ -284,10 +296,7 @@ func (h *windowsCommandHandler) configureOwnerLocked(userID string) error {
 	if err != nil {
 		return err
 	}
-	err = os.Chdir(working)
-	if err != nil {
-		return err
-	}
+	h.fileManager.SetDirectories(working, temporary)
 	sBasePath = directory
 	sWorkingPath = working
 	sTempPath = temporary
@@ -296,6 +305,7 @@ func (h *windowsCommandHandler) configureOwnerLocked(userID string) error {
 	if err != nil {
 		return E.Cause(err, "redirect crash output")
 	}
+	h.platformInterface.UpdateCrashDumpDirectory(directory, working)
 	savePlatformSnapshot()
 	h.server.oomRecorder.Relocate(working)
 	DiscardPowerReportDraft()
@@ -321,11 +331,26 @@ func (h *windowsCommandHandler) configureOwnerLocked(userID string) error {
 
 func prepareWindowsUserDirectory(root string, userID string) (string, string, error) {
 	directory := filepath.Join(root, userID)
-	digest := sha256.Sum256([]byte(userID))
-	legacyWorking := filepath.Join(root, windowsLegacyUsersDirName, hex.EncodeToString(digest[:]))
 	working := filepath.Join(directory, windowsWorkingDirectory)
-	if !rw.IsDir(working) && rw.IsDir(legacyWorking) && rw.IsFile(filepath.Join(directory, windowsStartOptionsName)) {
-		return directory, legacyWorking, nil
+	if !rw.IsDir(working) {
+		digest := sha256.Sum256([]byte(userID))
+		legacyParent := filepath.Join(root, windowsLegacyUsersDirName)
+		legacyWorking := filepath.Join(legacyParent, hex.EncodeToString(digest[:]))
+		if rw.IsDir(legacyWorking) {
+			err := os.MkdirAll(directory, 0o700)
+			if err != nil {
+				return "", "", err
+			}
+			err = migrateWindowsLegacyFiles(legacyWorking, directory)
+			if err != nil {
+				return "", "", E.Cause(err, "migrate legacy service files")
+			}
+			err = os.Rename(legacyWorking, working)
+			if err != nil {
+				return "", "", E.Cause(err, "migrate legacy working directory")
+			}
+			_ = os.Remove(legacyParent)
+		}
 	}
 	err := os.MkdirAll(working, 0o700)
 	if err != nil {
@@ -334,30 +359,55 @@ func prepareWindowsUserDirectory(root string, userID string) (string, string, er
 	return directory, working, nil
 }
 
+func migrateWindowsLegacyFiles(legacyWorking string, directory string) error {
+	legacyStartOptions := filepath.Join(legacyWorking, windowsStartOptionsName)
+	content, err := os.ReadFile(legacyStartOptions)
+	if err == nil {
+		err = filemanager.WriteFileAtomic(context.Background(), filepath.Join(directory, windowsServiceStateName), content, 0o600)
+		if err != nil {
+			return err
+		}
+		err = os.Rename(legacyStartOptions, filepath.Join(directory, windowsStartOptionsName))
+		if err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	err = os.Rename(filepath.Join(legacyWorking, windowsLegacyConfigName), filepath.Join(directory, configSnapshotFileName))
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 func (h *windowsCommandHandler) authorizeUnary(ctx context.Context, request any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-	connection, err := h.authorize(ctx, info.FullMethod)
+	err := h.authorizeAndPrepare(ctx, info.FullMethod)
 	if err != nil {
 		return nil, err
-	}
-	if connection != nil {
-		h.access.Lock()
-		if !h.closed {
-			err = h.prepareOwnerLocked(connection)
-		}
-		h.access.Unlock()
-		if err != nil {
-			return nil, err
-		}
 	}
 	return handler(ctx, request)
 }
 
 func (h *windowsCommandHandler) authorizeStream(server any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-	_, err := h.authorize(stream.Context(), info.FullMethod)
+	err := h.authorizeAndPrepare(stream.Context(), info.FullMethod)
 	if err != nil {
 		return err
 	}
 	return handler(server, stream)
+}
+
+func (h *windowsCommandHandler) authorizeAndPrepare(ctx context.Context, method string) error {
+	connection, err := h.authorize(ctx, method)
+	if err != nil || connection == nil {
+		return err
+	}
+	h.access.Lock()
+	defer h.access.Unlock()
+	if h.closed {
+		return nil
+	}
+	return h.prepareOwnerLocked(connection)
 }
 
 func (h *windowsCommandHandler) authorize(ctx context.Context, method string) (*windowsPeerConnection, error) {
@@ -446,7 +496,7 @@ func (h *windowsCommandHandler) saveState() error {
 	if err != nil {
 		return err
 	}
-	return atomicfile.WriteFile(filepath.Join(sBasePath, windowsServiceStateName), content, 0o600)
+	return filemanager.WriteFileAtomic(context.Background(), filepath.Join(sBasePath, windowsServiceStateName), content, 0o600)
 }
 
 func (h *windowsCommandHandler) StartOrReloadService(ctx context.Context, request *wrapperspb.StringValue) (*emptypb.Empty, error) {
@@ -455,7 +505,7 @@ func (h *windowsCommandHandler) StartOrReloadService(ctx context.Context, reques
 	if h.closed {
 		return nil, os.ErrClosed
 	}
-	err := atomicfile.WriteFile(configSnapshotPath(), []byte(request.Value), 0o600)
+	err := filemanager.WriteFileAtomic(context.Background(), configSnapshotPath(), []byte(request.Value), 0o600)
 	if err != nil {
 		return nil, E.Cause(err, "save service configuration")
 	}

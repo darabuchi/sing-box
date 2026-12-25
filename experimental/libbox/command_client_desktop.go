@@ -10,7 +10,6 @@ import (
 	rpc "github.com/sagernet/sing-box/experimental/libbox/internal/desktop"
 	E "github.com/sagernet/sing/common/exceptions"
 
-	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
@@ -108,7 +107,7 @@ type ServiceStatusSubscription struct {
 
 func (c *CommandClient) SubscribeServiceStatus(handler ServiceStatusHandler) (*ServiceStatusSubscription, error) {
 	session := new(ServiceStatusSubscription)
-	err := subscribeStatus(c, &session.streamSession, "service status", false, func(ctx context.Context, client daemon.StartedServiceClient) (grpc.ServerStreamingClient[daemon.ServiceStatus], error) {
+	err := subscribeStatus(c, &session.streamSession, "service status", false, func(ctx context.Context, client *commandServiceClient) (statusStream[daemon.ServiceStatus], error) {
 		return client.SubscribeServiceStatus(ctx, &emptypb.Empty{})
 	}, func(update *daemon.ServiceStatus) {
 		handler.OnStatusUpdate(int32(update.Status), update.ErrorMessage)
@@ -119,10 +118,8 @@ func (c *CommandClient) SubscribeServiceStatus(handler ServiceStatusHandler) (*S
 	return session, nil
 }
 
-type ServiceNotification Notification
-
 type NotificationHandler interface {
-	OnNotification(notification ServiceNotification)
+	OnNotification(notification Notification)
 	OnCancel(identifier string, typeID int32)
 	OnError(message string)
 }
@@ -133,13 +130,13 @@ type NotificationSubscription struct {
 
 func (c *CommandClient) SubscribeNotifications(handler NotificationHandler) (*NotificationSubscription, error) {
 	session := new(NotificationSubscription)
-	err := subscribeStatus(c, &session.streamSession, "notifications", false, func(ctx context.Context, client daemon.StartedServiceClient) (grpc.ServerStreamingClient[daemon.NotificationEvent], error) {
+	err := subscribeStatus(c, &session.streamSession, "notifications", false, func(ctx context.Context, client *commandServiceClient) (statusStream[daemon.NotificationEvent], error) {
 		return client.SubscribeNotifications(ctx, &emptypb.Empty{})
 	}, func(update *daemon.NotificationEvent) {
 		switch event := update.Event.(type) {
 		case *daemon.NotificationEvent_Send:
 			n := event.Send
-			handler.OnNotification(ServiceNotification{
+			handler.OnNotification(Notification{
 				Identifier: n.Identifier,
 				TypeName:   n.TypeName,
 				TypeID:     n.TypeID,

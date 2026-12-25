@@ -8,7 +8,6 @@ import (
 
 	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-tun"
-	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -45,7 +44,9 @@ func newStackDevice(options Options) (*stackDevice, error) {
 				options.Logger.Debug(E.Cause(err, "write packet batch"))
 			}
 		},
-		Route: options.Route,
+		Route:              options.Route,
+		RouteByDestination: options.RouteByDestination,
+		IsLocalAddress:     device.IsLocalAddress,
 	})
 	var err error
 	device.stack, err = newStack(options, device.memoryTun)
@@ -58,6 +59,12 @@ func newStackDevice(options Options) (*stackDevice, error) {
 
 func (d *stackDevice) Start() error {
 	return d.stack.Start()
+}
+
+func (d *stackDevice) IsLocalAddress(address netip.Addr) bool {
+	d.stateAccess.RLock()
+	defer d.stateAccess.RUnlock()
+	return isLocalAddress(d.options.Configuration.Address, address)
 }
 
 func (d *stackDevice) UpdateConfiguration(configuration Configuration) error {
@@ -80,32 +87,19 @@ func (d *stackDevice) UpdateConfiguration(configuration Configuration) error {
 }
 
 func (d *stackDevice) WriteInboundBuffers(packetBuffers []*buf.Buffer) error {
-	return d.WriteInboundBuffersWithUser(packetBuffers, "")
+	return d.processInboundBuffers(packetBuffers, d.writeBuffers)
 }
 
 func (d *stackDevice) WaitWriteInboundBuffers(packetBuffers []*buf.Buffer) error {
-	return d.WaitWriteInboundBuffersWithUser(packetBuffers, "")
+	return d.processInboundBuffers(packetBuffers, d.waitWriteBuffers)
 }
 
-func (d *stackDevice) WriteInboundBuffersWithUser(packetBuffers []*buf.Buffer, user string) error {
-	return d.processInboundBuffers(packetBuffers, func(buffers []*buf.Buffer) error {
-		return d.writeBuffers(buffers, user, false)
-	})
+func (d *stackDevice) writeBuffers(packetBuffers []*buf.Buffer) error {
+	return d.memoryTun.WriteBuffers(packetBuffers)
 }
 
-func (d *stackDevice) WaitWriteInboundBuffersWithUser(packetBuffers []*buf.Buffer, user string) error {
-	return d.processInboundBuffers(packetBuffers, func(buffers []*buf.Buffer) error {
-		return d.writeBuffers(buffers, user, true)
-	})
-}
-
-func (d *stackDevice) writeBuffers(packetBuffers []*buf.Buffer, user string, wait bool) error {
-	packets := common.Map(packetBuffers, (*buf.Buffer).Bytes)
-	if wait {
-		return d.memoryTun.WaitWritePacketsWithUser(packets, user)
-	}
-	_, err := d.memoryTun.WritePacketsWithUser(packets, user)
-	return err
+func (d *stackDevice) waitWriteBuffers(packetBuffers []*buf.Buffer) error {
+	return d.memoryTun.WaitWriteBuffers(packetBuffers)
 }
 
 func (d *stackDevice) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
